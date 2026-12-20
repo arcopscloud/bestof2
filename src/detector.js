@@ -1,6 +1,146 @@
 const fs = require('fs');
 const path = require('path');
 
+function readConfigText(projectDir, baseNames) {
+  const exts = ['.js', '.mjs', '.cjs', '.ts', '.mts'];
+  for (const base of baseNames) {
+    for (const ext of exts) {
+      const p = path.join(projectDir, `${base}${ext}`);
+      if (fs.existsSync(p)) {
+        try {
+          const raw = fs.readFileSync(p, 'utf8');
+          // Strip block and line comments so commented-out flags don't trigger false positives
+          return raw
+            .replace(/\/\*[\s\S]*?\*\//g, '')
+            .replace(/^\s*\/\/.*$/gm, '');
+        } catch (e) {}
+      }
+    }
+  }
+  return '';
+}
+
+function isNextStaticConfig(projectDir) {
+  const cfg = readConfigText(projectDir, ['next.config']);
+  return /\boutput\s*:\s*['"]export['"]/.test(cfg);
+}
+
+function isNuxtStaticConfig(projectDir) {
+  const cfg = readConfigText(projectDir, ['nuxt.config']);
+  return /\bssr\s*:\s*false\b/.test(cfg);
+}
+
+function isSvelteStaticConfig(projectDir, deps) {
+  if (deps['@sveltejs/adapter-static']) return true;
+  const cfg = readConfigText(projectDir, ['svelte.config']);
+  return /@sveltejs\/adapter-static/.test(cfg);
+}
+
+function isRemixStaticConfig(projectDir) {
+  const rrCfg = readConfigText(projectDir, ['react-router.config']);
+  if (/\bssr\s*:\s*false\b/.test(rrCfg)) return true;
+  const viteCfg = readConfigText(projectDir, ['vite.config']);
+  return /\bssr\s*:\s*false\b/.test(viteCfg);
+}
+
+function isAstroStaticConfig(projectDir) {
+  const cfg = readConfigText(projectDir, ['astro.config']);
+  return /\boutput\s*:\s*['"]static['"]/.test(cfg);
+}
+
+function hasFile(base, rel) {
+  return fs.existsSync(path.join(base, rel));
+}
+
+/**
+ * Post-build reclassification: inspects actual emitted artifacts so dynamic configs
+ * or custom scripts (e.g. `next build && next export`, `nuxt generate`) still deploy
+ * as pure Cloudflare Pages CDN sites with zero Lambda compute when no server exists.
+ */
+function reclassifyAfterBuild(frameworkInfo, projectDir) {
+  if (!frameworkInfo || frameworkInfo.category !== 'fullstack-separable') {
+    return frameworkInfo;
+  }
+
+  if (frameworkInfo.type === 'nextjs') {
+    if (hasFile(projectDir, 'out') && !hasFile(projectDir, '.next/standalone')) {
+      return {
+        ...frameworkInfo,
+        category: 'frontend-only',
+        type: 'static-nextjs',
+        name: 'Next.js (Static Export)',
+        staticDir: path.join(projectDir, 'out'),
+        staticPrefix: '',
+        serverDir: undefined
+      };
+    }
+  }
+
+  if (frameworkInfo.type === 'nitro') {
+    if (hasFile(projectDir, '.output/public') && !hasFile(projectDir, '.output/server')) {
+      return {
+        ...frameworkInfo,
+        category: 'frontend-only',
+        type: 'static-nitro',
+        name: `${frameworkInfo.name} (Static)`,
+        staticDir: path.join(projectDir, '.output/public'),
+        staticPrefix: '',
+        serverDir: undefined
+      };
+    }
+  }
+
+  if (frameworkInfo.type === 'sveltekit') {
+    const hasServerEntry =
+      hasFile(projectDir, 'build/handler.js') ||
+      hasFile(projectDir, 'build/index.js') ||
+      hasFile(projectDir, '.svelte-kit/output/server/index.js');
+    if ((hasFile(projectDir, 'build/client') || hasFile(projectDir, 'build/index.html')) && !hasServerEntry) {
+      return {
+        ...frameworkInfo,
+        category: 'frontend-only',
+        type: 'static-sveltekit',
+        name: 'SvelteKit (Static)',
+        staticDir: hasFile(projectDir, 'build/client')
+          ? path.join(projectDir, 'build/client')
+          : path.join(projectDir, 'build'),
+        staticPrefix: '',
+        serverDir: undefined
+      };
+    }
+  }
+
+  if (frameworkInfo.type === 'remix') {
+    if (hasFile(projectDir, 'build/client') && !hasFile(projectDir, 'build/server')) {
+      return {
+        ...frameworkInfo,
+        category: 'frontend-only',
+        type: 'static-remix',
+        name: `${frameworkInfo.name} (SPA)`,
+        staticDir: path.join(projectDir, 'build/client'),
+        staticPrefix: '',
+        serverDir: undefined
+      };
+    }
+  }
+
+  if (frameworkInfo.type === 'astro') {
+    if (hasFile(projectDir, 'dist') && !hasFile(projectDir, 'dist/server')) {
+      return {
+        ...frameworkInfo,
+        category: 'frontend-only',
+        type: 'static-astro',
+        name: 'Astro (Static)',
+        staticDir: path.join(projectDir, 'dist'),
+        staticPrefix: '',
+        serverDir: undefined
+      };
+    }
+  }
+
+  return frameworkInfo;
+}
+
 /**
  * Universal Framework & Architecture Detector.
  * Zero hardcoded framework limitations.
@@ -59,8 +199,22 @@ function detectFramework(projectDir) {
     };
   }
 
-  // Next.js
+  // Next.js (Static Export vs Full-Stack SSR)
   if (deps['next'] || fs.existsSync(path.join(projectDir, '.next'))) {
+    const isStatic =
+      isNextStaticConfig(projectDir) ||
+      (hasFile(projectDir, 'out') && !hasFile(projectDir, '.next/standalone'));
+    if (isStatic) {
+      return {
+        category: 'frontend-only',
+        type: 'static-nextjs',
+        name: 'Next.js (Static Export)',
+        projectName: sanitizedName,
+        staticDir: path.join(projectDir, 'out'),
+        staticPrefix: '',
+        publicDir: path.join(projectDir, 'public')
+      };
+    }
     return {
       category: 'fullstack-separable',
       type: 'nextjs',
@@ -73,9 +227,23 @@ function detectFramework(projectDir) {
     };
   }
 
-  // Nuxt / Nitro / TanStack Start / SolidStart
+  // Nuxt / Nitro / TanStack Start / SolidStart (Static/SPA vs Full-Stack SSR)
   if (deps['nuxt'] || deps['nitropack'] || deps['@tanstack/start'] || deps['solid-start'] || fs.existsSync(path.join(projectDir, '.output/nitro.json'))) {
     const name = deps['nuxt'] ? 'Nuxt' : deps['@tanstack/start'] ? 'TanStack Start' : deps['solid-start'] ? 'SolidStart' : 'Nitro';
+    const isStatic =
+      (deps['nuxt'] && isNuxtStaticConfig(projectDir)) ||
+      (hasFile(projectDir, '.output/public') && !hasFile(projectDir, '.output/server'));
+    if (isStatic) {
+      return {
+        category: 'frontend-only',
+        type: 'static-nitro',
+        name: `${name} (Static)`,
+        projectName: sanitizedName,
+        staticDir: path.join(projectDir, '.output/public'),
+        staticPrefix: '',
+        publicDir: path.join(projectDir, 'public')
+      };
+    }
     return {
       category: 'fullstack-separable',
       type: 'nitro',
@@ -88,8 +256,28 @@ function detectFramework(projectDir) {
     };
   }
 
-  // SvelteKit (with Node adapter)
+  // SvelteKit (adapter-static vs Node adapter)
   if (deps['@sveltejs/kit']) {
+    const hasServerEntry =
+      hasFile(projectDir, 'build/handler.js') ||
+      hasFile(projectDir, 'build/index.js') ||
+      hasFile(projectDir, '.svelte-kit/output/server/index.js');
+    const isStatic =
+      isSvelteStaticConfig(projectDir, deps) ||
+      ((hasFile(projectDir, 'build/client') || hasFile(projectDir, 'build/index.html')) && !hasServerEntry);
+    if (isStatic) {
+      return {
+        category: 'frontend-only',
+        type: 'static-sveltekit',
+        name: 'SvelteKit (Static)',
+        projectName: sanitizedName,
+        staticDir: hasFile(projectDir, 'build/client')
+          ? path.join(projectDir, 'build/client')
+          : path.join(projectDir, 'build'),
+        staticPrefix: '',
+        publicDir: path.join(projectDir, 'static')
+      };
+    }
     const staticDir = fs.existsSync(path.join(projectDir, 'build/client'))
       ? path.join(projectDir, 'build/client')
       : path.join(projectDir, '.svelte-kit/output/client');
@@ -109,13 +297,28 @@ function detectFramework(projectDir) {
     };
   }
 
-  // Remix / React Router v7
+  // Remix / React Router v7 (SPA mode ssr:false vs SSR)
   if (deps['@react-router/node'] || deps['@react-router/serve'] || deps['@remix-run/react'] || deps['@remix-run/node'] || deps['@remix-run/serve']) {
     const isRR7 = deps['@react-router/node'] || deps['@react-router/serve'];
+    const baseName = isRR7 ? 'React Router v7' : 'Remix';
+    const isStatic =
+      isRemixStaticConfig(projectDir) ||
+      (hasFile(projectDir, 'build/client') && !hasFile(projectDir, 'build/server'));
+    if (isStatic) {
+      return {
+        category: 'frontend-only',
+        type: 'static-remix',
+        name: `${baseName} (SPA)`,
+        projectName: sanitizedName,
+        staticDir: path.join(projectDir, 'build/client'),
+        staticPrefix: '',
+        publicDir: path.join(projectDir, 'public')
+      };
+    }
     return {
       category: 'fullstack-separable',
       type: 'remix',
-      name: isRR7 ? 'React Router v7' : 'Remix',
+      name: baseName,
       projectName: sanitizedName,
       staticDir: path.join(projectDir, 'build/client'),
       staticPrefix: '',
@@ -124,8 +327,8 @@ function detectFramework(projectDir) {
     };
   }
 
-  // Astro (SSR mode)
-  if (deps['astro'] && (deps['@astrojs/node'] || fs.existsSync(path.join(projectDir, 'dist/server')))) {
+  // Astro (SSR mode — explicit output:'static' stays frontend-only even if adapter is installed)
+  if (deps['astro'] && !isAstroStaticConfig(projectDir) && (deps['@astrojs/node'] || fs.existsSync(path.join(projectDir, 'dist/server')))) {
     return {
       category: 'fullstack-separable',
       type: 'astro',
@@ -221,4 +424,4 @@ function detectFramework(projectDir) {
   };
 }
 
-module.exports = { detectFramework };
+module.exports = { detectFramework, reclassifyAfterBuild };

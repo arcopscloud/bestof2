@@ -1,6 +1,6 @@
 {
   "name": "bestof2",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "description": "Dual-Cloud Deployment Engine: Frontend on Cloudflare Pages + Backend on AWS Lambda Web Functions",
   "main": "index.js",
   "bin": {

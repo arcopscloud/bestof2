@@ -18,7 +18,7 @@ for (let i = 0; i < 3; i++) {
   envSearchDir = parent;
 }
 
-const { detectFramework } = require('../detector');
+const { detectFramework, reclassifyAfterBuild } = require('../detector');
 const { extractNextJsRoutes } = require('../extractors/nextjs');
 const { extractNitroRoutes } = require('../extractors/nitro');
 const { extractUniversalRoutes } = require('../extractors/universal');
@@ -65,11 +65,18 @@ async function deploy(options = {}) {
   const config = loadConfig(projectDir);
 
   // 2. Detect Framework & Architecture Tier
-  const frameworkInfo = detectFramework(projectDir);
+  let frameworkInfo = detectFramework(projectDir);
   console.log(`✔ Framework detected: ${frameworkInfo.name}`);
 
   // 3. Build Project if Needed
   ensureBuilt(frameworkInfo, projectDir);
+
+  // 3b. Reclassify based on actual emitted build artifacts (catches dynamic static configs & custom build scripts)
+  const reclassified = reclassifyAfterBuild(frameworkInfo, projectDir);
+  if (reclassified.category !== frameworkInfo.category) {
+    console.log(`✔ Build output is static — deploying as ${reclassified.name} (Frontend CDN only, zero Lambda)`);
+    frameworkInfo = reclassified;
+  }
 
   const projectName = options.projectName || process.env.PROJECT_NAME || config.name || frameworkInfo.projectName || 'bestof2-app';
   const isLocal = options.local !== undefined ? options.local : !!process.env.BESTOF2_LOCAL;
@@ -206,18 +213,30 @@ function ensureBuilt(frameworkInfo, projectDir) {
       (!frameworkInfo.staticDir || !fs.existsSync(frameworkInfo.staticDir));
 
   if (needsBuild && fs.existsSync(path.join(targetDir, 'package.json'))) {
+    if (!fs.existsSync(path.join(targetDir, 'node_modules'))) {
+      console.log(`📦 Installing dependencies in ${targetDir}...`);
+      const installCmd = fs.existsSync(path.join(targetDir, 'package-lock.json')) ? 'npm ci' : 'npm install';
+      try {
+        execSync(installCmd, { cwd: targetDir, stdio: 'inherit' });
+      } catch (err) {
+        console.warn(`⚠ Dependency install warning: ${err.message}`);
+      }
+    }
     console.log(`🔨 Building ${frameworkInfo.name} for production...`);
     try {
+      const buildEnv = {
+        ...process.env,
+        NODE_ENV: 'production',
+        VITE_API_URL: process.env.VITE_API_URL || '',
+        NEXT_PUBLIC_API_URL: process.env.NEXT_PUBLIC_API_URL || ''
+      };
+      if (frameworkInfo.type === 'nextjs' && frameworkInfo.category === 'fullstack-separable') {
+        buildEnv.NEXT_PRIVATE_STANDALONE = 'true';
+      }
       execSync('npm run build', {
         cwd: targetDir,
         stdio: 'inherit',
-        env: {
-          ...process.env,
-          NODE_ENV: 'production',
-          NEXT_PRIVATE_STANDALONE: 'true',
-          VITE_API_URL: process.env.VITE_API_URL || '',
-          NEXT_PUBLIC_API_URL: process.env.NEXT_PUBLIC_API_URL || ''
-        }
+        env: buildEnv
       });
       if (isMonorepo) frameworkInfo.staticDir = path.join(targetDir, 'dist');
     } catch (e) {
