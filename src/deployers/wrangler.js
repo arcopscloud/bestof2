@@ -1,6 +1,7 @@
 const fs = require('fs');
 const path = require('path');
 const { execSync, spawn } = require('child_process');
+const { deployToCloudflareWorkers } = require('./cloudflare-workers');
 
 /**
  * Prepares the Cloudflare Pages deployment directory (.bestof2/cdn)
@@ -15,7 +16,7 @@ const { execSync, spawn } = require('child_process');
  * @param {string} [options.projectName] - Cloudflare project name
  * @param {number} [options.port] - Port for emulator fallback
  */
-function deployToWrangler({
+async function deployToWrangler({
   projectDir,
   staticDir,
   staticPrefix = '',
@@ -70,18 +71,34 @@ function deployToWrangler({
   const isAuthed = !local && hasCloudflareAuth();
 
   if (isAuthed) {
+    // Primary path: direct Cloudflare Workers Static Assets REST API (zero Wrangler CLI, ~2-4s)
+    if (process.env.CLOUDFLARE_ACCOUNT_ID && process.env.CLOUDFLARE_API_TOKEN) {
+      try {
+        const res = await deployToCloudflareWorkers({
+          projectName,
+          cdnDir,
+          workerCode,
+          accountId: process.env.CLOUDFLARE_ACCOUNT_ID,
+          apiToken: process.env.CLOUDFLARE_API_TOKEN,
+        });
+        return { url: res.url, cdnDir, mode: 'production', target: 'workers-static-assets' };
+      } catch (apiErr) {
+        console.warn(`⚠ Direct Workers API deploy failed (${apiErr.message}). Falling back to wrangler CLI...`);
+      }
+    }
+
     try {
       console.log(`🚀 Deploying to Cloudflare Pages production (${projectName})...`);
       try {
-        execSync(`npx wrangler pages project create "${projectName}" --production-branch main --force`, {
+        execSync(`npx -y wrangler pages project create "${projectName}" --production-branch main`, {
           cwd: projectDir,
-          stdio: 'pipe'
+          stdio: 'inherit'
         });
       } catch (e) {}
 
-      const deployOut = execSync(`npx wrangler pages deploy "${cdnDir}" --project-name "${projectName}" --branch main --commit-dirty=true`, {
+      const deployOut = execSync(`npx -y wrangler pages deploy "${cdnDir}" --project-name "${projectName}" --branch main --commit-dirty=true`, {
         cwd: projectDir,
-        stdio: 'pipe'
+        stdio: ['inherit', 'pipe', 'inherit']
       }).toString();
       process.stdout.write(deployOut);
 

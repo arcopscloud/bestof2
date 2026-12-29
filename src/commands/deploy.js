@@ -4,20 +4,6 @@ const os = require('os');
 const crypto = require('crypto');
 const { execSync } = require('child_process');
 
-// Auto-load .env from cwd or parent directories
-require('dotenv').config();
-let envSearchDir = process.cwd();
-for (let i = 0; i < 3; i++) {
-  const envCandidate = path.join(envSearchDir, '.env');
-  if (fs.existsSync(envCandidate)) {
-    require('dotenv').config({ path: envCandidate });
-    break;
-  }
-  const parent = path.dirname(envSearchDir);
-  if (parent === envSearchDir) break;
-  envSearchDir = parent;
-}
-
 const { detectFramework, reclassifyAfterBuild } = require('../detector');
 const { extractNextJsRoutes } = require('../extractors/nextjs');
 const { extractNitroRoutes } = require('../extractors/nitro');
@@ -90,7 +76,7 @@ async function deploy(options = {}) {
   // Case 1: Pure Frontend Framework (Cloudflare Pages only)
   // -------------------------------------------------------------------------
   if (frameworkInfo.category === 'frontend-only') {
-    frontendResult = deployToWrangler({
+    frontendResult = await deployToWrangler({
       projectDir,
       staticDir: frameworkInfo.staticDir,
       staticPrefix: frameworkInfo.staticPrefix || '',
@@ -114,6 +100,14 @@ async function deploy(options = {}) {
   // Case 2: Backend Deploy (AWS Lambda Web Function or Self-Host)
   // -------------------------------------------------------------------------
   if (hasAws) {
+    const resolvedBackendEnv = resolveBackendEnv(config.backend.env, options.env);
+    const envKeys = Object.keys(resolvedBackendEnv);
+    if (envKeys.length > 0) {
+      console.log(`🔑 Injecting ${envKeys.length} backend env var(s): ${envKeys.join(', ')}`);
+    } else {
+      console.log(`⚠ No backend env vars found in sourced shell environment (export/source your vars before running bestof2 deploy)`);
+    }
+
     backendUrl = await deployToLambda({
       functionName: options.functionName || `${projectName}-backend`,
       serverDir: frameworkInfo.serverDir,
@@ -124,7 +118,7 @@ async function deploy(options = {}) {
       timeoutSeconds: config.backend.timeoutSeconds,
       maxConcurrency: config.backend.maxConcurrency,
       memoryMB: config.backend.memoryMB,
-      envVars: config.backend.env
+      envVars: resolvedBackendEnv
     });
   } else if (frameworkInfo.category === 'backend-only') {
     console.log(`\n⚠ AWS credentials not found: skipping standalone backend deployment.`);
@@ -159,7 +153,7 @@ async function deploy(options = {}) {
     projectName
   });
 
-  frontendResult = deployToWrangler({
+  frontendResult = await deployToWrangler({
     projectDir,
     staticDir: frameworkInfo.staticDir,
     staticPrefix: frameworkInfo.staticPrefix || '',
@@ -243,6 +237,22 @@ function ensureBuilt(frameworkInfo, projectDir) {
       console.warn(`⚠ Build command finished with code ${e.status || 1}`);
     }
   }
+}
+
+const SOURCED_APP_KEYS = ['ARCOPS_API_KEY', 'ARCOPS_GATEWAY_URL', 'ARCOPS_TENANT_ID', 'FRONTEND_ORIGIN'];
+
+function resolveBackendEnv(configEnv = {}, optionEnv = {}) {
+  const merged = {};
+  for (const [k, v] of Object.entries(configEnv || {})) {
+    if (v !== undefined && v !== null && v !== '') merged[k] = String(v);
+  }
+  for (const k of new Set([...SOURCED_APP_KEYS, ...Object.keys(merged)])) {
+    if (process.env[k]) merged[k] = String(process.env[k]);
+  }
+  for (const [k, v] of Object.entries(optionEnv || {})) {
+    if (v !== undefined && v !== null && v !== '') merged[k] = String(v);
+  }
+  return merged;
 }
 
 function getSecretToken(projectDir) {

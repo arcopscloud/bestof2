@@ -1,14 +1,15 @@
 const fs = require('fs');
 const path = require('path');
 const { execSync } = require('child_process');
-require('dotenv').config();
 
 const {
   LambdaWebClient,
   CreateWebFunctionCommand,
   CreateWebFunctionRevisionCommand,
   GetWebFunctionCommand,
-  GetWebFunctionEndpointCommand
+  GetWebFunctionEndpointCommand,
+  GetWebFunctionRevisionCommand,
+  ListWebFunctionRevisionsCommand
 } = require('@aws-sdk/client-lambda-web');
 
 const {
@@ -325,7 +326,10 @@ import('./dist/server/entry.mjs');
     if (fs.existsSync(pkgPath)) {
       pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
     }
-    pkg.main = 'index.js';
+    const hasRootIndex = fs.existsSync(path.join(absServerDir, 'index.js'));
+    const hasDistIndex = fs.existsSync(path.join(absServerDir, 'dist/index.js'));
+    const targetMain = hasRootIndex ? 'index.js' : (hasDistIndex ? 'dist/index.js' : (pkg.main || 'index.js'));
+    pkg.main = targetMain;
     const isEsmProject = fs.existsSync(path.join(absServerDir, 'build/server/index.js')) ||
       fs.existsSync(indexMjsPath) ||
       fs.existsSync(path.join(absServerDir, 'dist/server/entry.mjs')) ||
@@ -334,7 +338,7 @@ import('./dist/server/entry.mjs');
       pkg.type = 'module';
     }
     fs.writeFileSync(pkgPath, JSON.stringify(pkg, null, 2), 'utf8');
-    console.log(`✔ Configured package.json entrypoint: "main": "index.js"`);
+    console.log(`✔ Configured package.json entrypoint: "main": "${targetMain}"`);
   } catch (e) {
     // Non-critical
   }
@@ -345,35 +349,44 @@ import('./dist/server/entry.mjs');
     fs.unlinkSync(absOutputZip);
   }
 
+  const baseExcludes = [
+    '-x ".bestof2/*"',
+    '-x ".git/*"',
+    '-x ".env"',
+    '-x ".env.*"',
+    '-x "*.log"',
+    '-x "*.map"',
+    '-x "tsconfig.json"',
+    '-x "node_modules/.cache/*"',
+    '-x "node_modules/typescript/*"',
+    '-x "node_modules/tsx/*"',
+    '-x "node_modules/esbuild/*"',
+    '-x "node_modules/@esbuild/*"',
+    '-x "node_modules/@types/*"'
+  ];
   let zipExcludes = '';
   if (fs.existsSync(path.join(absServerDir, 'build/server/index.js'))) {
     zipExcludes = [
+      ...baseExcludes,
       '-x "build/client/*"',
-      '-x ".bestof2/*"',
-      '-x ".git/*"',
       '-x "node_modules/.vite/*"',
       '-x "node_modules/vite/*"',
-      '-x "node_modules/typescript/*"',
       '-x "node_modules/@tailwindcss/*"',
       '-x "node_modules/tailwindcss/*"',
-      '-x "node_modules/@react-router/dev/*"',
-      '-x "node_modules/.cache/*"'
+      '-x "node_modules/@react-router/dev/*"'
     ].join(' ');
   } else if (fs.existsSync(path.join(absServerDir, 'dist/server/entry.mjs'))) {
     zipExcludes = [
+      ...baseExcludes,
       '-x "dist/client/*"',
-      '-x ".bestof2/*"',
-      '-x ".git/*"',
-      '-x "node_modules/.cache/*"',
       '-x "node_modules/.vite/*"',
       '-x "node_modules/vite/*"',
-      '-x "node_modules/@astrojs/compiler/*"',
-      '-x "node_modules/typescript/*"'
+      '-x "node_modules/@astrojs/compiler/*"'
     ].join(' ');
   } else if (fs.existsSync(path.join(absServerDir, 'server/adapter-index.js'))) {
-    zipExcludes = '-x "client/*" -x ".bestof2/*" -x ".git/*" -x "node_modules/.cache/*"';
+    zipExcludes = [...baseExcludes, '-x "client/*"'].join(' ');
   } else {
-    zipExcludes = '-x ".bestof2/*" -x ".git/*" -x "node_modules/.cache/*"';
+    zipExcludes = [...baseExcludes, '-x "src/*"'].join(' ');
   }
 
   console.log(`📦 Packaging server bundle into zip archive: ${path.basename(absOutputZip)}...`);
@@ -436,7 +449,11 @@ async function deployToLambda({
   } catch (err) {
     console.log(`📦 S3 bucket '${bucketName}' not found, attempting auto-creation...`);
     try {
-      await s3.send(new CreateBucketCommand({ Bucket: bucketName }));
+      const createParams = { Bucket: bucketName };
+      if (region && region !== 'us-east-1') {
+        createParams.CreateBucketConfiguration = { LocationConstraint: region };
+      }
+      await s3.send(new CreateBucketCommand(createParams));
       console.log(`✔ Created S3 deployment bucket: ${bucketName}`);
     } catch (createErr) {
       throw new Error(`S3 deployment bucket '${bucketName}' does not exist and could not be created: ${createErr.message}. Please create the bucket in AWS S3 Console.`);
@@ -515,6 +532,12 @@ async function deployToLambda({
     resolvedEnv.BESTOF2_SECRET = secretToken;
   }
 
+  // Log env var names only (never values) for deploy visibility
+  const resolvedEnvKeys = Object.keys(resolvedEnv);
+  if (resolvedEnvKeys.length > 0) {
+    console.log(`🔐 Lambda env vars queued: ${resolvedEnvKeys.join(', ')}`);
+  }
+
   if (!webFunctionExists) {
     console.log(`🌐 Creating new Lambda Web Function '${functionName}' (${runtime}, ${maxConcurrency} max concurrency, ${timeoutSeconds}s timeout)...`);
     const createRes = await lambdaWeb.send(new CreateWebFunctionCommand({
@@ -549,6 +572,25 @@ async function deployToLambda({
     console.log(`✔ Created AWS Lambda Web Function: ${functionName}`);
   } else {
     console.log(`🔄 Deploying new revision to Web Function '${functionName}'...`);
+    // Preserve existing environmentVariables configured in AWS Lambda Console across redeploys
+    let existingEnv = {};
+    try {
+      const listRes = await lambdaWeb.send(new ListWebFunctionRevisionsCommand({ functionName }));
+      const revisions = listRes?.revisions || listRes?.items || [];
+      if (revisions.length > 0) {
+        const latest = [...revisions].sort((a, b) => new Date(b.createdAt || 0) - new Date(a.createdAt || 0))[0];
+        if (latest?.revisionId) {
+          const revDetails = await lambdaWeb.send(new GetWebFunctionRevisionCommand({
+            functionName,
+            revisionId: latest.revisionId
+          }));
+          existingEnv = revDetails?.serviceConfig?.environmentVariables || {};
+        }
+      }
+    } catch {
+      // Best-effort preserve
+    }
+    const mergedEnv = { ...existingEnv, ...resolvedEnv };
     const revRes = await lambdaWeb.send(new CreateWebFunctionRevisionCommand({
       functionName: functionName,
       buildConfig: {
@@ -563,7 +605,7 @@ async function deployToLambda({
         executionRoleArn: resolvedRoleArn,
         maxConcurrencyPerEnvironment: Number.isInteger(maxConcurrency) ? maxConcurrency : 100,
         timeoutSeconds: Number.isInteger(timeoutSeconds) ? timeoutSeconds : 60,
-        environmentVariables: resolvedEnv
+        environmentVariables: mergedEnv
       }
     }));
     const newRevId = revRes.revisionId;
